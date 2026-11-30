@@ -25,6 +25,12 @@ export default async function Overview() {
   // Noise check: the same model + prompt run more than once.
   const repeats = groupRepeats(scored);
 
+  // One group per prompt version. The headline shows the best version (highest
+  // average exact F1) and its range across repeat runs, never a mix of versions.
+  const versions = groupByPrompt(scored);
+  const best = versions.reduce((a, b) => (mean(b.runs.map((r) => r.f1)) > mean(a.runs.map((r) => r.f1)) ? b : a));
+  const baseline = versions.find((v) => v.prompt === "v1");
+
   return (
     <>
       <h1>How often does an LLM pick the right billing code?</h1>
@@ -34,20 +40,49 @@ export default async function Overview() {
         an answer key I labeled by hand using official coding guidelines.
       </p>
 
-      {/* The stable findings: ranges across all scored runs, not one lucky run. */}
+      {/* Headline: the best prompt version, as a range across its repeat runs. */}
       <div className="cards">
-        <Card label="Exact code correct (F1)" value={pctRange(scored.map((r) => r.f1))}
-              note="Same code, every character" />
-        <Card label="Right disease (F1)" value={pctRange(scored.map((r) => r.category_f1))}
-              note="First 3 characters match" />
-        <Card label="Made-up codes" value={pctRange(scored.map((r) => r.hallucination_rate))}
-              note="Not in the official list, all caught by validation" />
+        <Card label={`Exact code correct (F1), ${best.prompt}`} value={pctRange(best.runs.map((r) => r.f1))}
+              note={baseline && baseline !== best
+                ? `Baseline v1: ${pctRange(baseline.runs.map((r) => r.f1))}`
+                : "Same code, every character"} />
+        <Card label={`Right disease (F1), ${best.prompt}`} value={pctRange(best.runs.map((r) => r.category_f1))}
+              note={baseline && baseline !== best
+                ? `Baseline v1: ${pctRange(baseline.runs.map((r) => r.category_f1))}`
+                : "First 3 characters match"} />
+        <Card label={`Made-up codes, ${best.prompt}`} value={pctRange(best.runs.map((r) => r.hallucination_rate))}
+              note={baseline && baseline !== best
+                ? `Baseline v1: ${pctRange(baseline.runs.map((r) => r.hallucination_rate))}`
+                : "Not in the official list"} />
         <Card label="Answer key" value={`${notes.notes.length} notes`}
               note={`${nCodes} ICD-10 codes across 3 specialties`} />
       </div>
+
+      <h2>By prompt version</h2>
+      <div className="tablewrap">
+        <table>
+          <thead>
+            <tr><th>Prompt</th><th>Approach</th><th className="num">Runs</th>
+                <th className="num">Exact F1</th><th className="num">Disease F1</th><th className="num">Made up</th></tr>
+          </thead>
+          <tbody>
+            {versions.map((v) => (
+              <tr key={v.prompt}>
+                <td><strong>{v.prompt}</strong></td>
+                <td className="small">{APPROACH[v.prompt] ?? ""}</td>
+                <td className="num">{v.runs.length}</td>
+                <td className="num"><strong>{pctRange(v.runs.map((r) => r.f1))}</strong></td>
+                <td className="num">{pctRange(v.runs.map((r) => r.category_f1))}</td>
+                <td className="num">{pctRange(v.runs.map((r) => r.hallucination_rate))}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
       <p className="small" style={{ marginTop: 8 }}>
-        Ranges cover all {scored.length} scored runs. The gap between the first two numbers is the main
-        finding: the model usually knows the disease, but not the exact billable code.
+        Ranges span each version&apos;s repeat runs. v1 and v2 recall codes from memory: they usually find the
+        disease but pick the wrong row of the code family. v3 retrieves the real candidate codes first, which
+        closes most of that gap.
       </p>
 
       <h2>Exact vs right-disease, per run</h2>
@@ -67,14 +102,19 @@ export default async function Overview() {
         ))}
       </div>
 
-      {repeats.map((g) => (
-        <div className="callout" key={g.key}>
-          <strong>Noise check.</strong> Prompt {g.prompt} on {g.model} was run {g.runs.length} times
-          with identical settings. Exact F1 ranged {pctRange(g.runs.map((r) => r.f1))}, a swing of{" "}
-          {Math.round((g.spread) * 1000) / 10} points. Differences between prompts smaller than that
-          can&apos;t be told apart from chance with {latest.notes_evaluated} labeled notes.
+      {repeats.length > 0 && (
+        <div className="callout">
+          <strong>Noise check.</strong> Identical settings, run more than once:{" "}
+          {repeats.map((g, k) => (
+            <span key={g.key}>
+              {k > 0 && "; "}prompt {g.prompt} moved {Math.round(g.spread * 1000) / 10} points
+              ({pctRange(g.runs.map((r) => r.f1))})
+            </span>
+          ))}
+          . Differences smaller than that can&apos;t be told apart from chance with {latest.notes_evaluated} labeled
+          notes; larger ones can.
         </div>
-      ))}
+      )}
 
       <h2>All runs</h2>
       <div className="tablewrap">
@@ -142,6 +182,26 @@ function Card({ label, value, note }: { label: string; value: string; note: stri
       <div className="note">{note}</div>
     </div>
   );
+}
+
+const APPROACH: Record<string, string> = {
+  v1: "Baseline: one call, codes from memory",
+  v2: "Plus eight general coding-guideline rules",
+  v3: "Retrieval: list conditions, search the official codes, choose from them",
+};
+
+function mean(xs: (number | null)[]) {
+  const v = xs.filter((x): x is number => x != null);
+  return v.length ? v.reduce((a, b) => a + b, 0) / v.length : 0;
+}
+
+/** Scored runs grouped by prompt version, in version order (v1, v2, v3). */
+function groupByPrompt(runs: Run[]) {
+  const groups = new Map<string, Run[]>();
+  for (const r of runs) groups.set(r.prompt_version, [...(groups.get(r.prompt_version) ?? []), r]);
+  return [...groups.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([prompt, rs]) => ({ prompt, runs: rs }));
 }
 
 /** Groups scored runs that used the same model and prompt, keeping groups of 2 or more. */

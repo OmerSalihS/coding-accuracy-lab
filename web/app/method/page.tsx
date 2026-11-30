@@ -86,6 +86,13 @@ export default async function MethodPage() {
           character) and <em>category</em> (first three characters: the right disease).</li>
       </ol>
       <p>
+        Three prompt versions were compared on the same model and notes. <strong>v1</strong> asks for codes directly.
+        <strong> v2</strong> adds eight general coding-guideline rules. <strong>v3</strong> uses retrieval: the model
+        first lists the documented conditions in words, my search finds the real candidate codes in the official
+        list and Index, and the model then chooses only from those candidates (off-list codes are dropped in code).
+        v3 was debugged on notes outside the eval set before it was run.
+      </p>
+      <p>
         Model: <code>gemini-3.5-flash-lite</code>. The larger Gemini 3.8 and 3.7 Flash models returned
         &ldquo;high demand&rdquo; errors on the free tier, so all {nScored} scored runs use the same Lite model. Every
         run records its model, prompt version and settings.
@@ -96,8 +103,9 @@ export default async function MethodPage() {
         <li><strong>Small sample.</strong> {nNotes} notes, 5 to 13 per specialty. Specialty numbers are rough signals only.</li>
         <li><strong>Run-to-run noise.</strong> The same prompt run twice moved exact F1 by about 5 points, so smaller
           differences between prompts can&apos;t be told apart from chance yet.</li>
-        <li><strong>Prompt tuned on the test set.</strong> Prompt v2 was written after reading v1&apos;s mistakes on these
-          same notes, so its score here is optimistic. The unlabeled eval notes are kept unseen as a future held-out set.</li>
+        <li><strong>Method tuned on the test set.</strong> v2 and v3 were designed after reading earlier mistakes on these
+          same notes, so their scores here are somewhat optimistic. The unlabeled eval notes are kept unseen as a
+          held-out set for confirming v3 on notes that never influenced it.</li>
         <li><strong>One labeler.</strong> No second coder to measure agreement between labelers.</li>
         <li><strong>Transcriptions, not billing records.</strong> MTSamples notes were not written for billing and are
           sometimes incomplete.</li>
@@ -119,10 +127,10 @@ export default async function MethodPage() {
 
       <h2>What I&apos;d do next</h2>
       <ul>
-        <li><strong>Retrieval.</strong> The model usually finds the right disease but picks the wrong code inside the
-          family. Giving it candidate codes from the official Index, instead of asking it to recall them, targets
-          exactly that gap.</li>
-        <li><strong>More labels and a held-out set</strong>, so prompt changes are tested on notes that never influenced them.</li>
+        <li><strong>Confirm v3 on held-out notes</strong> labeled after the method was frozen.</li>
+        <li><strong>Fix what retrieval can&apos;t.</strong> v3&apos;s remaining errors are judgment errors (coding
+          &ldquo;probable&rdquo; diagnoses in outpatient notes), codes found only through the Index rather than by
+          title, and secondary conditions missed in long notes.</li>
         <li><strong>Repeated runs, averaged</strong>, to separate real improvements from noise.</li>
         <li><strong>A second labeler</strong> on a subset, to measure how much coders themselves agree.</li>
       </ul>
