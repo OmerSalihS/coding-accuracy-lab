@@ -3,3 +3,6 @@ __pycache__/
 .env
 data/raw/
 logs/
+
+# personal meeting prep, kept out of the public repo
+docs/demo-script.md
