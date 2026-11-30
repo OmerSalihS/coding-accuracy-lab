@@ -28,6 +28,11 @@ load_dotenv(ROOT / ".env")   # reads GEMINI_API_KEY (and GEMINI_MODEL) from .env
 
 DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 MAX_ATTEMPTS = 3   # retry a failed API call this many times
+# How long the model "thinks" before answering. At the model's default the
+# first full run timed out on Google's side (503 "Deadline expired"), so we
+# use LOW and record the level with each run.
+DEFAULT_THINKING = "LOW"
+TIMEOUT_MS = 180_000   # give up on a single API call after 3 minutes
 
 
 # The exact shape we want back from Gemini. The SDK turns these classes into a
@@ -48,13 +53,14 @@ def load_prompt(version):
     return (PROMPTS_DIR / f"{version}.txt").read_text(encoding="utf-8")
 
 
-def ask_gemini(client, model, prompt, note_text):
+def ask_gemini(client, model, prompt, note_text, thinking):
     """Send one note to Gemini and return a CodingResult. Retries on errors."""
     config = types.GenerateContentConfig(
         system_instruction=prompt,
         response_mime_type="application/json",
         response_schema=CodingResult,
         temperature=0,   # least random, so reruns give (nearly) the same answer
+        thinking_config=types.ThinkingConfig(thinking_level=thinking),
     )
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
@@ -97,7 +103,7 @@ def clean_codes(result):
         yield code, s
 
 
-def try_one_note(client, model, prompt, note_id):
+def try_one_note(client, model, prompt, note_id, thinking):
     """Print Gemini's answer for one note without saving anything."""
     with connect() as conn, conn.cursor() as cur:
         cur.execute("select raw_text, in_eval_set from notes where id = %s", (note_id,))
@@ -105,7 +111,7 @@ def try_one_note(client, model, prompt, note_id):
         if in_eval:
             print("Warning: this note is in the eval set. Seeing the model's codes "
                   "before you label it can bias your labels.\n")
-        result = ask_gemini(client, model, prompt, text)
+        result = ask_gemini(client, model, prompt, text, thinking)
         for code, s in clean_codes(result):
             status = validate(cur, code, s.code_type)
             shown = display_code(code) if s.code_type == "ICD10" else code
@@ -114,24 +120,24 @@ def try_one_note(client, model, prompt, note_id):
             print(f"  missing doc: {flag}")
 
 
-def run_eval_set(client, model, prompt_version, comment):
+def run_eval_set(client, model, prompt_version, comment, thinking):
     prompt = load_prompt(prompt_version)
     with connect() as conn, conn.cursor() as cur:
         cur.execute("insert into runs (model_name, prompt_version, comment) values (%s, %s, %s) "
-                    "returning id", (model, prompt_version, comment))
+                    "returning id", (model, prompt_version, f"thinking={thinking}; {comment or ''}"))
         run_id = cur.fetchone()[0]
         conn.commit()
 
         cur.execute("select id from notes where in_eval_set order by id")
         note_ids = [r[0] for r in cur.fetchall()]
-        print(f"Run {run_id}: {model}, prompt {prompt_version}, {len(note_ids)} notes")
+        print(f"Run {run_id}: {model}, prompt {prompt_version}, thinking {thinking}, {len(note_ids)} notes")
 
         failed = []
         for i, note_id in enumerate(note_ids, start=1):
             cur.execute("select raw_text from notes where id = %s", (note_id,))
             text = cur.fetchone()[0]
             try:
-                result = ask_gemini(client, model, prompt, text)
+                result = ask_gemini(client, model, prompt, text, thinking)
             except Exception as e:
                 print(f"  [{i}/{len(note_ids)}] note {note_id}: FAILED ({e})")
                 failed.append(note_id)
@@ -165,21 +171,24 @@ def main():
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--note", type=int, help="try a single note and print the result")
     parser.add_argument("--comment", help="a note to yourself stored with the run")
+    parser.add_argument("--thinking", default=DEFAULT_THINKING,
+                        choices=["MINIMAL", "LOW", "MEDIUM", "HIGH"], help="how long the model thinks")
     parser.add_argument("--list-models", action="store_true")
     args = parser.parse_args()
 
     if not os.environ.get("GEMINI_API_KEY"):
         raise SystemExit("GEMINI_API_KEY is not set. Copy .env.example to .env and add your key.")
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"],
+                          http_options=types.HttpOptions(timeout=TIMEOUT_MS))
 
     if args.list_models:
         for m in client.models.list():
             if "generateContent" in (m.supported_actions or []):
                 print(m.name.removeprefix("models/"))
     elif args.note:
-        try_one_note(client, args.model, load_prompt(args.prompt), args.note)
+        try_one_note(client, args.model, load_prompt(args.prompt), args.note, args.thinking)
     else:
-        run_eval_set(client, args.model, args.prompt, args.comment)
+        run_eval_set(client, args.model, args.prompt, args.comment, args.thinking)
 
 
 if __name__ == "__main__":
