@@ -121,5 +121,4 @@ prompts/                 v1.txt, v2.txt, v3_extract.txt, v3_choose.txt
 data/labels/             the answer key (CSV)
 api/main.py              read-only FastAPI service
 web/                     Next.js dashboard: Overview, Notes, Note detail, Method
-docs/walkthrough.html    every file explained in plain language
 ```
