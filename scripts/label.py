@@ -4,6 +4,8 @@ Usage:
   python scripts/label.py              # open the next unlabeled eval note
   python scripts/label.py --note 12    # open a specific note by id
   python scripts/label.py --status     # show labeling progress
+  python scripts/label.py --specialty cardio   # only unlabeled notes of one specialty
+                                               # (cardio, gastro, ortho)
 
 Commands inside a note:
   M54.50          add an ICD-10-CM code (checked against the official list)
@@ -162,12 +164,14 @@ def label_note(conn, note_id):
             conn.commit()  # save after every command
 
 
-def next_unlabeled(cur, skip):
+def next_unlabeled(cur, skip, specialty=None):
+    """Next eval note with no labels. specialty: optional start of its name, e.g. 'cardio'."""
     cur.execute("""select n.id from notes n
                    where n.in_eval_set
+                     and n.specialty ilike %s
                      and not exists (select 1 from reference_labels r where r.note_id = n.id)
                      and not (n.id = any(%s))
-                   order by n.id limit 1""", (list(skip),))
+                   order by n.id limit 1""", (f"{specialty or ''}%", list(skip)))
     row = cur.fetchone()
     return row[0] if row else None
 
@@ -186,6 +190,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--note", type=int)
     parser.add_argument("--status", action="store_true")
+    parser.add_argument("--specialty", help="only notes whose specialty starts with this: cardio, gastro, ortho")
     args = parser.parse_args()
 
     with connect() as conn:
@@ -199,9 +204,9 @@ def main():
         seen = set()
         while True:
             with conn.cursor() as cur:
-                note_id = next_unlabeled(cur, seen)
+                note_id = next_unlabeled(cur, seen, args.specialty)
             if note_id is None:
-                print("No unlabeled eval notes left.")
+                print("No unlabeled eval notes left" + (f" for '{args.specialty}'." if args.specialty else "."))
                 return
             seen.add(note_id)
             if not label_note(conn, note_id):
