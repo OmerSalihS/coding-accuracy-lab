@@ -6,6 +6,9 @@ answer key, catches invented codes against the official code list, and compares 
 An AI that suggests billing codes is only useful if someone can say how often it's right, so the measurement was
 built alongside the model, not after it.
 
+**Live dashboard: [coding-accuracy-lab.vercel.app](https://coding-accuracy-lab.vercel.app)**: every labeled note,
+with the model's codes next to the answer key, for each run.
+
 ## Results
 
 Gemini (`gemini-3.5-flash-lite`) on 24 hand-labeled clinical notes, 35 ICD-10-CM codes, across Orthopedic,
@@ -110,6 +113,9 @@ python scripts/export_labels.py                     # back up labels to CSV
 # 5. Dashboard
 uvicorn api.main:app --reload --port 8000            # API, docs at localhost:8000/docs
 cd web && npm install && npm run dev                 # site at localhost:3000
+
+# 6. Update the live site after a new run (it reads web/data/snapshot.json)
+python scripts/export_site_data.py && git add web/data/snapshot.json && git commit -m "Update snapshot" && git push
 ```
 
 ## Project layout
