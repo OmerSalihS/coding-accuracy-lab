@@ -20,6 +20,7 @@ from google import genai
 from google.genai import errors, types
 from pydantic import BaseModel
 
+from code_search import candidates_for
 from db import connect, display_code, normalize_code
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -50,24 +51,33 @@ class CodingResult(BaseModel):
     missing_documentation_flags: list[str]
 
 
+# Retrieval pipeline (prompt v3), call 1: the conditions in words, no codes yet.
+class Condition(BaseModel):
+    description: str   # as documented, with every detail
+    lookups: list[str] # 1-3 ways to search the Index for it
+
+
+class Extraction(BaseModel):
+    conditions: list[Condition]
+
+
 def load_prompt(version):
     return (PROMPTS_DIR / f"{version}.txt").read_text(encoding="utf-8")
 
 
-def ask_gemini(client, model, prompt, note_text, thinking):
-    """Send one note to Gemini and return a CodingResult. Retries on errors."""
+def ask_gemini(client, model, prompt, contents, thinking, schema=CodingResult):
+    """Send one request to Gemini and return its answer parsed into `schema`.
+    Retries on temporary errors."""
     config = types.GenerateContentConfig(
         system_instruction=prompt,
         response_mime_type="application/json",
-        response_schema=CodingResult,
+        response_schema=schema,
         temperature=0,   # least random, so reruns give (nearly) the same answer
         thinking_config=types.ThinkingConfig(thinking_level=thinking),
     )
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
-            response = client.models.generate_content(
-                model=model, contents=f"Clinical note:\n\n{note_text}", config=config
-            )
+            response = client.models.generate_content(model=model, contents=contents, config=config)
             if response.parsed is None:
                 raise ValueError(f"could not parse response: {response.text[:200]}")
             return response.parsed
@@ -104,7 +114,61 @@ def clean_codes(result):
         yield code, s
 
 
-def try_one_note(client, model, prompt, note_id, thinking):
+def code_note(client, model, cur, text, thinking, pipeline, prompts):
+    """Suggest codes for one note. Returns (CodingResult, retrieval details or None).
+
+    pipeline "single": one call, the model recalls codes from memory (v1, v2).
+    pipeline "retrieval": three steps (v3):
+      1. Gemini lists the conditions in words, with a short Index lookup each.
+      2. Our own search (code_search.py) finds real, billable candidate codes.
+      3. Gemini chooses codes from those candidates only.
+    """
+    note = f"Clinical note:\n\n{text}"
+    if pipeline == "single":
+        return ask_gemini(client, model, prompts["single"], note, thinking), None
+
+    extraction = ask_gemini(client, model, prompts["extract"], note, thinking, schema=Extraction)
+    retrieved = [(c, candidates_for(cur, c.lookups)) for c in extraction.conditions]
+
+    result = ask_gemini(client, model, prompts["choose"], note + format_candidates(retrieved), thinking)
+
+    # Enforce "choose only from the candidates" in code, not just in the prompt:
+    # an ICD-10 code that wasn't offered is dropped (and counted), so v3 can't
+    # invent codes. CPT codes are kept, since there's no CPT list to retrieve from.
+    dropped = off_list(result, retrieved)
+    result.suggested_codes = [
+        s for s in result.suggested_codes
+        if not (s.code_type == "ICD10" and normalize_code(s.code) in dropped)
+    ]
+    return result, {"retrieved": retrieved, "dropped": dropped}
+
+
+def format_candidates(retrieved):
+    """The candidate list as text for the model, one category at a time.
+    A code with a 7th character is shown once, e.g. "S22.080_", with a key
+    explaining the letters that can go in place of the "_"."""
+    lines = ["", "", "CANDIDATE CODES"]
+    for condition, groups in retrieved:
+        lines.append(f"\nFor: {condition.description}")
+        if not groups:
+            lines.append("  (no candidates found)")
+        for g in groups:
+            key = "; ".join(f"{letter} = {meaning}" for letter, meaning in sorted(g["key"].items()))
+            lines.append(f"  Category {display_code(g['category'])}"
+                         + (f"  (7th character, in place of _: {key})" if key else ""))
+            for stem, desc, letters in g["rows"]:
+                shown = display_code(stem) + ("_" if letters else "")
+                lines.append(f"    {shown}  {desc}")
+    return "\n".join(lines)
+
+
+def off_list(result, retrieved):
+    """ICD-10 codes the model chose that were not among the candidates."""
+    allowed = {code for _, groups in retrieved for g in groups for code in g["codes"]}
+    return [code for code, s in clean_codes(result) if s.code_type == "ICD10" and code not in allowed]
+
+
+def try_one_note(client, model, note_id, thinking, pipeline, prompts):
     """Print Gemini's answer for one note without saving anything."""
     with connect() as conn, conn.cursor() as cur:
         cur.execute("select raw_text, in_eval_set from notes where id = %s", (note_id,))
@@ -112,17 +176,30 @@ def try_one_note(client, model, prompt, note_id, thinking):
         if in_eval:
             print("Warning: this note is in the eval set. Seeing the model's codes "
                   "before you label it can bias your labels.\n")
-        result = ask_gemini(client, model, prompt, text, thinking)
+        result, details = code_note(client, model, cur, text, thinking, pipeline, prompts)
+        if details is not None:
+            print("Step 1, conditions found, and step 2, candidates retrieved:")
+            if not details["retrieved"]:
+                print("  (none)")
+            for condition, groups in details["retrieved"]:
+                print(f"  - {condition.description}  [lookups: {condition.lookups}]")
+                print(f"    categories: " + ", ".join(
+                    f"{display_code(g['category'])} ({len(g['rows'])} rows)" for g in groups))
+            print("\nStep 3, codes chosen:")
         for code, s in clean_codes(result):
             status = validate(cur, code, s.code_type)
             shown = display_code(code) if s.code_type == "ICD10" else code
             print(f"  {s.code_type:5} {shown:9} {s.confidence:.2f}  {status:15} {s.justification}")
         for flag in result.missing_documentation_flags:
             print(f"  missing doc: {flag}")
+        if details is not None and details["dropped"]:
+            print(f"  ! dropped, not among the candidates: {[display_code(c) for c in details['dropped']]}")
 
 
-def run_eval_set(client, model, prompt_version, comment, thinking):
-    prompt = load_prompt(prompt_version)
+def run_eval_set(client, model, prompt_version, comment, thinking, pipeline, prompts):
+    # Two Gemini calls per note in the retrieval pipeline, so wait twice as long.
+    pause = PAUSE_SECONDS * (2 if pipeline == "retrieval" else 1)
+    off_list_total = 0
     with connect() as conn, conn.cursor() as cur:
         cur.execute("insert into runs (model_name, prompt_version, comment) values (%s, %s, %s) "
                     "returning id", (model, prompt_version, f"thinking={thinking}; {comment or ''}"))
@@ -136,11 +213,13 @@ def run_eval_set(client, model, prompt_version, comment, thinking):
         failed = []
         for i, note_id in enumerate(note_ids, start=1):
             if i > 1:
-                time.sleep(PAUSE_SECONDS)   # stay under the per-minute request limit
+                time.sleep(pause)   # stay under the per-minute request limit
             cur.execute("select raw_text from notes where id = %s", (note_id,))
             text = cur.fetchone()[0]
             try:
-                result = ask_gemini(client, model, prompt, text, thinking)
+                result, details = code_note(client, model, cur, text, thinking, pipeline, prompts)
+                if details is not None:
+                    off_list_total += len(details["dropped"])
             except Exception as e:
                 print(f"  [{i}/{len(note_ids)}] note {note_id}: FAILED ({e})")
                 failed.append(note_id)
@@ -164,6 +243,8 @@ def run_eval_set(client, model, prompt_version, comment, thinking):
         print(f"\nRun {run_id} done. Validation:")
         for status, n in cur.fetchall():
             print(f"  {status:15} {n}")
+        if pipeline == "retrieval":
+            print(f"ICD-10 codes dropped (chosen from outside the candidates): {off_list_total}")
         if failed:
             print(f"Failed notes (no predictions saved): {failed}")
 
@@ -176,8 +257,16 @@ def main():
     parser.add_argument("--comment", help="a note to yourself stored with the run")
     parser.add_argument("--thinking", default=DEFAULT_THINKING,
                         choices=["MINIMAL", "LOW", "MEDIUM", "HIGH"], help="how long the model thinks")
+    parser.add_argument("--pipeline", default="single", choices=["single", "retrieval"],
+                        help="single: one call (v1, v2). retrieval: extract, search, choose (v3)")
     parser.add_argument("--list-models", action="store_true")
     args = parser.parse_args()
+
+    if args.pipeline == "retrieval":
+        args.prompt = "v3"   # saved with the run; the prompts are v3_extract and v3_choose
+        prompts = {"extract": load_prompt("v3_extract"), "choose": load_prompt("v3_choose")}
+    else:
+        prompts = {"single": load_prompt(args.prompt)}
 
     if not os.environ.get("GEMINI_API_KEY"):
         raise SystemExit("GEMINI_API_KEY is not set. Copy .env.example to .env and add your key.")
@@ -189,9 +278,10 @@ def main():
             if "generateContent" in (m.supported_actions or []):
                 print(m.name.removeprefix("models/"))
     elif args.note:
-        try_one_note(client, args.model, load_prompt(args.prompt), args.note, args.thinking)
+        try_one_note(client, args.model, args.note, args.thinking, args.pipeline, prompts)
     else:
-        run_eval_set(client, args.model, args.prompt, args.comment, args.thinking)
+        run_eval_set(client, args.model, args.prompt, args.comment, args.thinking,
+                     args.pipeline, prompts)
 
 
 if __name__ == "__main__":
