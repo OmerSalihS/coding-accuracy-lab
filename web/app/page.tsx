@@ -1,8 +1,9 @@
-// Overview page ("/"). This is a server component: it runs inside Next.js,
-// asks the API for data, and sends finished HTML to the browser.
+// Overview ("/"): a short write-up of the finding, with one chart.
+// A server component: it fetches the data, then sends finished HTML.
+import Link from "next/link";
 import { getNotes, getRunMetrics, getRuns, pct, pctRange, type Run } from "@/lib/api";
+import { APPROACH, beforeAfter, noisePoints, type VersionGroup } from "@/lib/summary";
 
-// Render on every request (never cache), so new runs appear immediately.
 export const dynamic = "force-dynamic";
 
 export default async function Overview() {
@@ -12,219 +13,140 @@ export default async function Overview() {
   } catch {
     return <ApiDown />;
   }
+  const { before, after, groups } = beforeAfter(runs);
+  if (!before || !after) return <p>No scored runs yet. Run <code>scripts/evaluate.py</code>.</p>;
 
-  // Only runs that evaluate.py has scored have numbers to show.
-  const scored = runs.filter((r) => r.f1 != null);
-  if (scored.length === 0) return <p>No scored runs yet. Run <code>scripts/evaluate.py</code>.</p>;
-
-  const latest = scored[0]; // runs arrive newest first
-  const [metrics, notes] = await Promise.all([getRunMetrics(latest.id), getNotes(latest.id)]);
-  const nCodes = notes.notes.reduce((sum, n) => sum + n.n_icd_labels, 0);
-  const bySpecialty = metrics.filter((m) => m.specialty != null && m.match_level === "exact");
-
-  // Noise check: the same model + prompt run more than once.
-  const repeats = groupRepeats(scored);
-
-  // One group per prompt version. The headline shows the best version (highest
-  // average exact F1) and its range across repeat runs, never a mix of versions.
-  const versions = groupByPrompt(scored);
-  const best = versions.reduce((a, b) => (mean(b.runs.map((r) => r.f1)) > mean(a.runs.map((r) => r.f1)) ? b : a));
-  const baseline = versions.find((v) => v.prompt === "v1");
+  const [notes, metrics] = await Promise.all([getNotes(after.id), getRunMetrics(after.id)]);
+  const nNotes = notes.notes.length;
+  const base = groups.find((g) => g.prompt === before.prompt_version)!;
+  const best = groups.find((g) => g.prompt === after.prompt_version)!;
+  const v2 = groups.find((g) => g.prompt === "v2");
+  const noise = noisePoints(groups);
+  const f1 = (g: VersionGroup) => pctRange(g.runs.map((r) => r.f1));
+  const improved = best !== base;
 
   return (
-    <>
-      <h1>How often does an LLM pick the right billing code?</h1>
-      <p className="lead">
-        Gemini suggests ICD-10-CM codes for public, de-identified clinical notes (MTSamples).
-        Every suggestion is checked against the official FY2027 code list, then scored against
-        an answer key I labeled by hand using official coding guidelines.
+    <article>
+      <h1>
+        {improved
+          ? "Giving the model the real codes to choose from nearly doubled how often it picks the exact one."
+          : "How often does an LLM pick the exact billing code?"}
+      </h1>
+
+      <p>
+        I asked an LLM (<span className="mono">{after.model_name}</span>) to assign ICD-10-CM diagnosis codes to{" "}
+        {nNotes} public clinical notes, and scored it against an answer key I labeled by hand using the official
+        coding guidelines.
       </p>
-
-      {/* Headline: the best prompt version, as a range across its repeat runs. */}
-      <div className="cards">
-        <Card label={`Exact code correct (F1), ${best.prompt}`} value={pctRange(best.runs.map((r) => r.f1))}
-              note={baseline && baseline !== best
-                ? `Baseline v1: ${pctRange(baseline.runs.map((r) => r.f1))}`
-                : "Same code, every character"} />
-        <Card label={`Right disease (F1), ${best.prompt}`} value={pctRange(best.runs.map((r) => r.category_f1))}
-              note={baseline && baseline !== best
-                ? `Baseline v1: ${pctRange(baseline.runs.map((r) => r.category_f1))}`
-                : "First 3 characters match"} />
-        <Card label={`Made-up codes, ${best.prompt}`} value={pctRange(best.runs.map((r) => r.hallucination_rate))}
-              note={baseline && baseline !== best
-                ? `Baseline v1: ${pctRange(baseline.runs.map((r) => r.hallucination_rate))}`
-                : "Not in the official list"} />
-        <Card label="Answer key" value={`${notes.notes.length} notes`}
-              note={`${nCodes} ICD-10 codes across 3 specialties`} />
-      </div>
-
-      <h2>By prompt version</h2>
-      <div className="tablewrap">
-        <table>
-          <thead>
-            <tr><th>Prompt</th><th>Approach</th><th className="num">Runs</th>
-                <th className="num">Exact F1</th><th className="num">Disease F1</th><th className="num">Made up</th></tr>
-          </thead>
-          <tbody>
-            {versions.map((v) => (
-              <tr key={v.prompt}>
-                <td><strong>{v.prompt}</strong></td>
-                <td className="small">{APPROACH[v.prompt] ?? ""}</td>
-                <td className="num">{v.runs.length}</td>
-                <td className="num"><strong>{pctRange(v.runs.map((r) => r.f1))}</strong></td>
-                <td className="num">{pctRange(v.runs.map((r) => r.category_f1))}</td>
-                <td className="num">{pctRange(v.runs.map((r) => r.hallucination_rate))}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      <p className="small" style={{ marginTop: 8 }}>
-        Ranges span each version&apos;s repeat runs. v1 and v2 recall codes from memory: they usually find the
-        disease but pick the wrong row of the code family. v3 retrieves the real candidate codes first, which
-        closes most of that gap.
+      <p>
+        Working from memory, it found the right disease {pctRange(base.runs.map((r) => r.category_f1))} of the time,
+        but the exact billable code only {f1(base)} of the time. The hard part of coding isn&apos;t naming the
+        disease; it&apos;s the detail: which side, open or closed, first visit or follow-up.
+        {v2 && <> Adding coding rules to the prompt ({f1(v2)}) made no difference beyond run-to-run noise.</>}
       </p>
-
-      <h2>Exact vs right-disease, per run</h2>
-      <div className="legend">
-        <span><i className="swatch" style={{ background: "var(--accent)" }} />Exact code F1</span>
-        <span><i className="swatch" style={{ background: "var(--accent-soft)", outline: "1px solid var(--accent)" }} />Right disease F1</span>
-      </div>
-      <div className="bars">
-        {[...scored].reverse().map((r) => (
-          <div className="bar-row" key={r.id}>
-            <div className="bar-label">Run {r.id} · prompt {r.prompt_version}</div>
-            <div className="bar-track">
-              <div className="bar exact" style={{ width: `${(r.f1 ?? 0) * 85}%` }}><span>{pct(r.f1)}</span></div>
-              <div className="bar category" style={{ width: `${(r.category_f1 ?? 0) * 85}%` }}><span>{pct(r.category_f1)}</span></div>
-            </div>
-          </div>
-        ))}
-      </div>
-
-      {repeats.length > 0 && (
-        <div className="callout">
-          <strong>Noise check.</strong> Identical settings, run more than once:{" "}
-          {repeats.map((g, k) => (
-            <span key={g.key}>
-              {k > 0 && "; "}prompt {g.prompt} moved {Math.round(g.spread * 1000) / 10} points
-              ({pctRange(g.runs.map((r) => r.f1))})
-            </span>
-          ))}
-          . Differences smaller than that can&apos;t be told apart from chance with {latest.notes_evaluated} labeled
-          notes; larger ones can.
-        </div>
+      {improved && (
+        <p>
+          So I changed the approach. The model now lists the conditions in words, my search finds the matching codes
+          in the official code list, and the model picks from those. Exact accuracy rose to {f1(best)}, and it invented
+          no codes; working from memory, {pctRange(base.runs.map((r) => r.hallucination_rate))} of its codes
+          didn&apos;t exist.
+        </p>
       )}
 
-      <h2>All runs</h2>
-      <div className="tablewrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Run</th><th>Model</th><th>Prompt</th><th>Note</th>
-              <th className="num">Precision</th><th className="num">Recall</th>
-              <th className="num">F1</th><th className="num">Disease F1</th><th className="num">Made up</th>
-            </tr>
-          </thead>
-          <tbody>
-            {runs.map((r) => (
-              <tr key={r.id} className={r.f1 == null ? "dim" : undefined}>
-                <td>{r.id}</td>
-                <td className="mono">{r.model_name}</td>
-                <td>{r.prompt_version}</td>
-                <td className="small">{r.comment}</td>
-                <td className="num">{pct(r.precision)}</td>
-                <td className="num">{pct(r.recall)}</td>
-                <td className="num"><strong>{pct(r.f1)}</strong></td>
-                <td className="num">{pct(r.category_f1)}</td>
-                <td className="num">{pct(r.hallucination_rate)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      <p className="small" style={{ marginTop: 8 }}>
-        Exact-match scores on ICD-10-CM codes. Run 1 failed (Google&apos;s servers timed out) and has no score.
+      <RangeChart groups={groups} />
+      <p className="small">
+        Exact-code F1. Each line spans repeat runs with identical settings
+        {noise != null && <>. The same prompt run twice moved by up to {noise} points, so smaller differences don&apos;t count</>}.
       </p>
 
-      <h2>By specialty, run {latest.id}</h2>
-      <div className="tablewrap">
-        <table>
-          <thead>
-            <tr><th>Specialty</th><th className="num">Notes</th><th className="num">Precision</th>
-                <th className="num">Recall</th><th className="num">F1</th></tr>
-          </thead>
-          <tbody>
-            {bySpecialty.map((m) => (
-              <tr key={m.specialty}>
-                <td>{m.specialty}</td>
-                <td className="num">{m.notes_evaluated}</td>
-                <td className="num">{pct(m.precision)}</td>
-                <td className="num">{pct(m.recall)}</td>
-                <td className="num">{pct(m.f1)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      <p className="small" style={{ marginTop: 8 }}>
-        Only 5 to 13 notes per specialty: treat these as rough signals, not conclusions.
+      <h2>What it still gets wrong</h2>
+      <p>
+        Retrieval fixes <em>which</em> code gets picked, not judgment. The model still codes uncertain diagnoses as if
+        they were confirmed, as in <Link href="/notes/600">note 600</Link>, where the echo only says
+        &ldquo;suggestive of endocarditis&rdquo;. In long notes it can also lose secondary conditions:
+        in <Link href="/notes/387">note 387</Link> it missed the pancreatic cancer itself.
       </p>
-    </>
+      <p>
+        <Link href="/notes">See every note</Link>, with the model&apos;s codes next to mine, or read{" "}
+        <Link href="/method">how this was done</Link>. The notes are public and de-identified (MTSamples), so no
+        patient data was used.
+      </p>
+
+      <details>
+        <summary>All runs and per-specialty scores</summary>
+        <div className="tablewrap">
+          <table>
+            <thead>
+              <tr><th>Run</th><th>Prompt</th><th className="num">Precision</th><th className="num">Recall</th>
+                  <th className="num">F1</th><th className="num">Right disease</th><th className="num">Invented</th></tr>
+            </thead>
+            <tbody>
+              {runs.map((r) => (
+                <tr key={r.id}>
+                  <td>{r.id}</td>
+                  <td>{r.f1 == null ? `${r.prompt_version}, failed (no results)` : r.prompt_version}</td>
+                  <td className="num">{pct(r.precision)}</td>
+                  <td className="num">{pct(r.recall)}</td>
+                  <td className="num">{pct(r.f1)}</td>
+                  <td className="num">{pct(r.category_f1)}</td>
+                  <td className="num">{pct(r.hallucination_rate)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <p className="small">Run {after.id} by specialty (5 to 13 notes each, so treat these as rough):</p>
+        <div className="tablewrap">
+          <table>
+            <thead><tr><th>Specialty</th><th className="num">Notes</th><th className="num">F1</th></tr></thead>
+            <tbody>
+              {metrics.filter((m) => m.specialty && m.match_level === "exact").map((m) => (
+                <tr key={m.specialty}>
+                  <td>{m.specialty}</td>
+                  <td className="num">{m.notes_evaluated}</td>
+                  <td className="num">{pct(m.f1)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </article>
   );
 }
 
-function Card({ label, value, note }: { label: string; value: string; note: string }) {
+/** One row per prompt version: a line from its lowest to its highest run. */
+function RangeChart({ groups }: { groups: VersionGroup[] }) {
+  const summary = groups.map((g) => `${g.prompt} ${pctRange(g.runs.map((r) => r.f1))}`).join(", ");
   return (
-    <div className="card">
-      <div className="label">{label}</div>
-      <div className="value">{value}</div>
-      <div className="note">{note}</div>
-    </div>
+    <figure className="chart" role="img" aria-label={`Exact-code F1 by prompt version: ${summary}`}>
+      {groups.map((g) => {
+        const f1s = g.runs.map((r) => (r.f1 ?? 0) * 100);
+        const lo = Math.min(...f1s);
+        const hi = Math.max(...f1s);
+        return (
+          <div className="chart-row" key={g.prompt}>
+            <div className="chart-label">{g.prompt}<span>{APPROACH[g.prompt] ?? ""}</span></div>
+            <div className="chart-track">
+              <div className="chart-range" style={{ left: `${lo}%`, width: `${hi - lo}%` }} />
+              {f1s.map((v, i) => <div className="chart-dot" key={i} style={{ left: `${v}%` }} />)}
+            </div>
+            <div className="chart-value">{pctRange(g.runs.map((r) => r.f1))}</div>
+          </div>
+        );
+      })}
+      <div className="chart-axis" aria-hidden="true">
+        <span /><div><span>0%</span><span>50%</span><span>100%</span></div><span />
+      </div>
+    </figure>
   );
-}
-
-const APPROACH: Record<string, string> = {
-  v1: "Baseline: one call, codes from memory",
-  v2: "Plus eight general coding-guideline rules",
-  v3: "Retrieval: list conditions, search the official codes, choose from them",
-};
-
-function mean(xs: (number | null)[]) {
-  const v = xs.filter((x): x is number => x != null);
-  return v.length ? v.reduce((a, b) => a + b, 0) / v.length : 0;
-}
-
-/** Scored runs grouped by prompt version, in version order (v1, v2, v3). */
-function groupByPrompt(runs: Run[]) {
-  const groups = new Map<string, Run[]>();
-  for (const r of runs) groups.set(r.prompt_version, [...(groups.get(r.prompt_version) ?? []), r]);
-  return [...groups.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([prompt, rs]) => ({ prompt, runs: rs }));
-}
-
-/** Groups scored runs that used the same model and prompt, keeping groups of 2 or more. */
-function groupRepeats(runs: Run[]) {
-  const groups = new Map<string, Run[]>();
-  for (const r of runs) {
-    const key = `${r.model_name}|${r.prompt_version}`;
-    groups.set(key, [...(groups.get(key) ?? []), r]);
-  }
-  return [...groups.entries()]
-    .filter(([, rs]) => rs.length > 1)
-    .map(([key, rs]) => {
-      const f1s = rs.map((r) => r.f1 ?? 0);
-      return { key, model: rs[0].model_name, prompt: rs[0].prompt_version, runs: rs,
-               spread: Math.max(...f1s) - Math.min(...f1s) };
-    });
 }
 
 function ApiDown() {
   return (
-    <div className="callout">
-      <strong>Can&apos;t reach the API.</strong> Start it from the project folder with{" "}
-      <code>uvicorn api.main:app --reload --port 8000</code>, and make sure Docker (the database) is running.
-    </div>
+    <p>
+      I can&apos;t reach the data. Locally, start the API from the project folder with{" "}
+      <code>uvicorn api.main:app --reload --port 8000</code>, with Docker running.
+    </p>
   );
 }

@@ -1,9 +1,12 @@
-// Note detail ("/notes/600"). The folder name [id] makes this a dynamic route:
+// Note page ("/notes/600"). The folder name [id] makes this a dynamic route:
 // whatever is in the URL after /notes/ arrives as params.id.
-// Left: the note itself. Right: the model's codes sorted against my labels.
+// Top: the model's codes against mine, for the chosen run and (if different)
+// the "before" run. Below: the note itself.
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { getNote, getNotes, pct, type Code } from "@/lib/api";
+import { getNote, getNotes, getRuns, type Code, type NoteDetail } from "@/lib/api";
+import { beforeAfter, runName } from "@/lib/summary";
+import RunSwitch from "../../RunSwitch";
 
 export const dynamic = "force-dynamic";
 
@@ -13,105 +16,114 @@ type Search = Promise<{ run?: string }>;
 export default async function NotePage({ params, searchParams }: { params: Params; searchParams: Search }) {
   const { id } = await params;
   const { run } = await searchParams;
-  const runId = run ? Number(run) : undefined;
+  const runs = await getRuns();
+  const { before, after } = beforeAfter(runs);
+  const runId = run ? Number(run) : after?.id;
 
-  let detail;
+  let detail: NoteDetail;
   try {
     detail = await getNote(Number(id), runId);
   } catch {
-    notFound(); // shows Next.js's 404 page (unlabeled notes are not served)
+    notFound(); // shows the 404 page (unlabeled notes are not served)
   }
-  const { note, predictions, missed, icd10_score: score } = detail;
+  // Also show the "before" run underneath, so the change is visible on one page.
+  const compare = before && before.id !== detail.run_id
+    ? await getNote(Number(id), before.id).catch(() => null)
+    : null;
 
-  // Previous / next labeled note, in the same order as the Notes list.
+  const { note } = detail;
+  const shown = runs.find((r) => r.id === detail.run_id)!;
   const ids = (await getNotes(detail.run_id)).notes.map((n) => n.id);
   const i = ids.indexOf(note.id);
-  const prev = i > 0 ? ids[i - 1] : null;
-  const next = i < ids.length - 1 ? ids[i + 1] : null;
-
-  const groups = (type: "ICD10" | "CPT") => ({
-    match: predictions.filter((p) => p.code_type === type && p.result === "match"),
-    wrong: predictions.filter((p) => p.code_type === type && p.result === "model_only"),
-    missed: missed.filter((m) => m.code_type === type),
-  });
-  const icd = groups("ICD10");
-  const cpt = groups("CPT");
 
   return (
+    <article>
+      <p className="small" style={{ marginTop: 32 }}><Link href={`/notes?run=${detail.run_id}`}>All notes</Link></p>
+      <h1 style={{ marginTop: 8 }}>{note.sample_name}</h1>
+      <p className="muted">Note {note.id} · {note.specialty}</p>
+
+      <RunSwitch runs={runs} current={detail.run_id} before={before} after={after}
+                 href={(r) => `/notes/${note.id}?run=${r}`} />
+
+      <h2>{runName(shown, before, after)}: <Score detail={detail} /></h2>
+      <CodeList detail={detail} />
+
+      {compare && (
+        <>
+          <h3>{runName(before!, before, after)}: <Score detail={compare} /></h3>
+          <CodeList detail={compare} quotes={false} />
+        </>
+      )}
+
+      <hr />
+      <h2>The note</h2>
+      <div className="notetext">
+        {note.paragraphs.map((p, k) =>
+          /^[A-Z][A-Z0-9 /&(),-]+:$/.test(p)
+            ? <p key={k} className="heading">{p.slice(0, -1)}</p>  // a section header like "FINDINGS:"
+            : <p key={k}>{p}</p>,
+        )}
+      </div>
+
+      <nav className="pager" aria-label="Other notes">
+        {i > 0 ? <Link href={`/notes/${ids[i - 1]}?run=${detail.run_id}`}>← Note {ids[i - 1]}</Link> : <span />}
+        {i < ids.length - 1 && <Link href={`/notes/${ids[i + 1]}?run=${detail.run_id}`}>Note {ids[i + 1]} →</Link>}
+      </nav>
+    </article>
+  );
+}
+
+/** "2 of 3 codes right, 1 wrong" for the diagnosis (ICD-10) codes. */
+function Score({ detail }: { detail: NoteDetail }) {
+  const { hits, wrong, missed } = detail.icd10_score;
+  const total = hits + missed;
+  if (total === 0) {
+    return <>{wrong === 0 ? "no diagnosis documented, none guessed" : `no diagnosis documented, but it guessed ${wrong}`}</>;
+  }
+  return <>{hits} of {total} right{wrong > 0 && `, ${wrong} wrong`}</>;
+}
+
+/** ✓ matched, ✗ suggested but wrong, ○ missed. Diagnosis codes first, then CPT. */
+function CodeList({ detail, quotes = true }: { detail: NoteDetail; quotes?: boolean }) {
+  const all = [
+    ...detail.predictions.filter((p) => p.result === "match"),
+    ...detail.predictions.filter((p) => p.result === "model_only"),
+    ...detail.missed,
+  ];
+  const icd = all.filter((c) => c.code_type === "ICD10");
+  // CPT is only scored where I labeled CPT, so only show it there.
+  const hasCptLabels = detail.labels.some((l) => l.code_type === "CPT");
+  const cpt = hasCptLabels ? all.filter((c) => c.code_type === "CPT") : [];
+  return (
     <>
-      <div className="crumbs">
-        <Link href={`/notes?run=${detail.run_id}`}>← All notes</Link>
-        <span className="small">Run {detail.run_id}</span>
-        <span className="spacer" />
-        {prev && <Link href={`/notes/${prev}?run=${detail.run_id}`}>← Note {prev}</Link>}
-        {next && <Link href={`/notes/${next}?run=${detail.run_id}`}>Note {next} →</Link>}
-      </div>
-
-      <h1>Note {note.id} · {note.sample_name}</h1>
-      <p className="lead">{note.specialty}</p>
-
-      <div className="split">
-        <section className="notetext">
-          {note.paragraphs.map((p, k) =>
-            /^[A-Z][A-Z0-9 /&(),-]+:$/.test(p)
-              ? <h3 key={k}>{p}</h3>  // a section header like "FINDINGS:"
-              : <p key={k}>{p}</p>,
-          )}
-        </section>
-
-        <aside className="codes">
-          <div className="score">
-            <div><strong>{score.hits}</strong> hit{score.hits === 1 ? "" : "s"}</div>
-            <div><strong>{score.wrong}</strong> wrong</div>
-            <div><strong>{score.missed}</strong> missed</div>
-            <div className="small">Precision {pct(score.precision)} · Recall {pct(score.recall)}</div>
-          </div>
-
-          <h2>ICD-10-CM</h2>
-          {icd.match.length + icd.wrong.length + icd.missed.length === 0 && (
-            <p className="small">No diagnosis documented, and the model suggested none. Correct.</p>
-          )}
-          <CodeGroup title="Both agree" tone="good" codes={icd.match} />
-          <CodeGroup title="Model only (wrong)" tone="bad" codes={icd.wrong} />
-          <CodeGroup title="Missed by the model" tone="neutral" codes={icd.missed} />
-
-          {cpt.match.length + cpt.wrong.length + cpt.missed.length > 0 && (
-            <>
-              <h2>CPT <span className="small">(secondary, not validated)</span></h2>
-              <CodeGroup title="Both agree" tone="good" codes={cpt.match} />
-              <CodeGroup title="Model only" tone="bad" codes={cpt.wrong} />
-              <CodeGroup title="Missed by the model" tone="neutral" codes={cpt.missed} />
-            </>
-          )}
-        </aside>
-      </div>
+      {icd.length > 0 && <ul className="plain codes">{icd.map((c) => <CodeItem key={c.code + c.result} c={c} quote={quotes} />)}</ul>}
+      {cpt.length > 0 && (
+        <>
+          <p className="small" style={{ marginTop: 16 }}>Procedure codes (CPT, a secondary track, not validated):</p>
+          <ul className="plain codes">{cpt.map((c) => <CodeItem key={c.code + c.result} c={c} quote={quotes} />)}</ul>
+        </>
+      )}
     </>
   );
 }
 
-function CodeGroup({ title, tone, codes }: { title: string; tone: "good" | "bad" | "neutral"; codes: Code[] }) {
-  if (codes.length === 0) return null;
+function CodeItem({ c, quote }: { c: Code; quote: boolean }) {
+  const mark = {
+    match: ["✓", "good", "Right, matches my label:"],
+    model_only: ["✗", "bad", "Wrong, not in my labels:"],
+    missed: ["○", "muted", "Missed:"],
+  }[c.result ?? "missed"];
   return (
-    <div className={`group ${tone}`}>
-      <div className="group-title">{title}</div>
-      {codes.map((c) => (
-        <div className="code" key={`${c.code_type}-${c.code}`}>
-          <div className="code-head">
-            <span className="mono code-id">{c.display}</span>
-            <StatusBadge status={c.validation_status} />
-            {c.confidence != null && <span className="small">confidence {c.confidence.toFixed(2)}</span>}
-          </div>
-          {c.description && <div className="code-desc">{c.description}</div>}
-          {c.justification && <div className="quote">“{c.justification}”</div>}
-        </div>
-      ))}
-    </div>
+    <li>
+      <span className={`mark ${mark[1]}`}><span aria-hidden="true">{mark[0]}</span><span className="sr-only">{mark[2]}</span></span>
+      <span className="code">{c.display}</span>
+      <span className="detail">
+        {c.description || <span className="muted">{c.code_type === "CPT" ? "procedure code" : ""}</span>}
+        {c.result === "missed" && <span className="muted"> (missed)</span>}
+      </span>
+      {c.validation_status === "not_found" && <span className="flag bad">Not a real ICD-10-CM code: invented by the model.</span>}
+      {c.validation_status === "not_billable" && <span className="flag muted">A category heading, not a billable code.</span>}
+      {quote && c.justification && <span className="quote">&ldquo;{c.justification}&rdquo;</span>}
+    </li>
   );
-}
-
-/** What the official-code-list check said about a model's code. */
-function StatusBadge({ status }: { status?: Code["validation_status"] }) {
-  if (status === "not_found") return <span className="badge bad">Made up: not a real code</span>;
-  if (status === "not_billable") return <span className="badge warn">Header: not billable</span>;
-  return null;
 }
