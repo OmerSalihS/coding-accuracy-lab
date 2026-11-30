@@ -1,5 +1,14 @@
-// Talks to the FastAPI service (api/main.py). Every page gets its data through
-// these functions, so the API address and the data shapes live in one place.
+// Where the pages get their data. Every page goes through these functions, so
+// the data source and the data shapes live in one place.
+//
+// Two sources, same answers:
+// - Locally: the FastAPI service (api/main.py), reading Postgres live.
+// - On Vercel: data/snapshot.json, saved by scripts/export_site_data.py, so the
+//   live site needs no database or Python server. Vercel sets VERCEL=1 itself;
+//   USE_SNAPSHOT=1 lets you try snapshot mode locally.
+import snapshotData from "@/data/snapshot.json";
+
+const USE_SNAPSHOT = process.env.VERCEL === "1" || process.env.USE_SNAPSHOT === "1";
 
 // The pages fetch on the server (inside Next.js), not in the browser.
 // API_URL can be set in the environment; locally it's the uvicorn server.
@@ -71,14 +80,44 @@ export type NoteDetail = {
   icd10_score: { hits: number; wrong: number; missed: number; precision: number | null; recall: number | null; f1: number | null };
 };
 
+// ---- The snapshot: the same answers, saved in one file ----
+
+type NotesList = { run_id: number; notes: NoteSummary[] };
+type Snapshot = {
+  latest_run: number;
+  runs: Run[];
+  metrics: Record<string, Metric[]>;   // run id -> scores
+  notes: Record<string, NotesList>;    // run id -> notes list
+  note: Record<string, NoteDetail>;    // "noteId-runId" -> note page
+};
+// "as unknown as" tells TypeScript to trust our shape instead of working one
+// out from the whole 500 KB file.
+const snapshot = snapshotData as unknown as Snapshot;
+
+/** Look something up in the snapshot; missing = same as the API's 404. */
+function saved<T>(value: T | undefined, what: string): Promise<T> {
+  return value === undefined ? Promise.reject(new Error(`Not in snapshot: ${what}`)) : Promise.resolve(value);
+}
+
 // ---- One function per endpoint ----
 
-export const getRuns = () => get<Run[]>("/api/runs");
-export const getRunMetrics = (runId: number) => get<Metric[]>(`/api/runs/${runId}/metrics`);
+export const getRuns = () =>
+  USE_SNAPSHOT ? saved(snapshot.runs, "runs") : get<Run[]>("/api/runs");
+
+export const getRunMetrics = (runId: number) =>
+  USE_SNAPSHOT
+    ? saved(snapshot.metrics[runId], `metrics for run ${runId}`)
+    : get<Metric[]>(`/api/runs/${runId}/metrics`);
+
 export const getNotes = (runId?: number) =>
-  get<{ run_id: number; notes: NoteSummary[] }>(`/api/notes${runId ? `?run_id=${runId}` : ""}`);
+  USE_SNAPSHOT
+    ? saved(snapshot.notes[runId ?? snapshot.latest_run], `notes for run ${runId}`)
+    : get<NotesList>(`/api/notes${runId ? `?run_id=${runId}` : ""}`);
+
 export const getNote = (id: number, runId?: number) =>
-  get<NoteDetail>(`/api/notes/${id}${runId ? `?run_id=${runId}` : ""}`);
+  USE_SNAPSHOT
+    ? saved(snapshot.note[`${id}-${runId ?? snapshot.latest_run}`], `note ${id}`)
+    : get<NoteDetail>(`/api/notes/${id}${runId ? `?run_id=${runId}` : ""}`);
 
 // ---- Formatting helpers ----
 
