@@ -15,6 +15,7 @@ Commands inside a note:
   quit            exit
 """
 import argparse
+import re
 import textwrap
 
 from db import connect, display_code, normalize_code
@@ -45,17 +46,66 @@ def print_labels(cur, note_id):
         print(f"  {code_type:5} {display_code(code) if code_type == 'ICD10' else code:9} {desc}")
 
 
+SEARCH_LIMIT = 20
+
+# Abbreviations doctors write, and the words the code titles use instead.
+ABBREVIATIONS = {
+    "afib": "atrial fibrillation", "a-fib": "atrial fibrillation",
+    "cad": "atherosclerotic heart disease", "chf": "heart failure",
+    "ckd": "chronic kidney disease", "copd": "chronic obstructive pulmonary",
+    "dm": "diabetes", "dvt": "deep vein thrombosis", "gerd": "gastro-esophageal reflux",
+    "htn": "hypertension", "mi": "myocardial infarction", "oa": "osteoarthritis",
+    "pvd": "peripheral vascular disease", "sob": "shortness of breath",
+    "uti": "urinary tract infection", "cva": "cerebral infarction", "aaa": "abdominal aortic aneurysm",
+}
+
+
 def search(cur, query):
-    words = query.split()
+    """Find codes whose title, or whose official index/inclusion terms, contain every word."""
+    words = []
+    for w in query.split():
+        words += ABBREVIATIONS.get(w.lower(), w).split()
     if not words:
         return
-    where = " and ".join(["long_desc ilike %s"] * len(words))
-    cur.execute(f"""select code, is_billable, long_desc from icd10_codes
-                    where {where} order by is_billable desc, code limit 20""",
-                [f"%{w}%" for w in words])
-    for code, billable, desc in cur.fetchall():
+    if " ".join(words).lower() != query.strip().lower():
+        print(f"  (searching: {' '.join(words)})")
+    # '\m' = start of a word, so "chf" can't match inside "pitchfork".
+    # re.escape stops characters like '(' being read as regex syntax.
+    patterns = [r"\m" + re.escape(w) for w in words]
+    title_match = " and ".join(["long_desc ~* %s"] * len(words))
+    term_match = " and ".join(["term ~* %s"] * len(words))
+    # One row per code. 'via' is the shortest index/inclusion term that matched,
+    # or null when only the code's own title matched. Ranking: billable codes
+    # first, then the shortest matching text, since a short match like
+    # "Obstruction of bile duct" is usually closer than a long index path.
+    # count(*) over () = total matches, before the limit.
+    cur.execute(f"""
+        with hits as (
+            select code, null::text as via from icd10_codes where {title_match}
+            union all
+            select code, term from icd10_terms where {term_match}
+        ), one_per_code as (
+            select distinct on (code) code, via from hits
+            order by code, via is null, length(via)
+        )
+        select o.code, coalesce(c.is_billable, false), coalesce(c.long_desc, ''), o.via,
+               count(*) over ()
+        from one_per_code o left join icd10_codes c on c.code = o.code
+        order by coalesce(c.is_billable, false) desc,
+                 least(length(c.long_desc), coalesce(length(o.via), 9999)), o.code
+        limit {SEARCH_LIMIT}""", patterns + patterns)
+    rows = cur.fetchall()
+    if not rows:
+        print("  no matches; try fewer or shorter words")
+        return
+    for code, billable, desc, via, _ in rows:
         print(f"  {display_code(code):9} {'   ' if billable else '(H)'} {desc}")
-    print("  (H) = header, not billable")
+        if via:
+            print(f"  {'':13}↳ official index: {via if len(via) <= 90 else via[:87] + '...'}")
+    total = rows[0][4]
+    print("  (H) = header, not billable"
+          + (f"   |   showing {SEARCH_LIMIT} of {total}: add words to narrow it"
+             if total > SEARCH_LIMIT else ""))
 
 
 def add_icd10(cur, note_id, raw):

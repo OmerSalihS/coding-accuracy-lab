@@ -22,6 +22,16 @@ create table icd10_codes (
   release      text not null
 );
 
+-- Extra search terms from the CDC Index and Tabular inclusion notes, so a
+-- search for "sacroiliac pain" finds M53.3. Loaded by load_icd10_terms.py.
+-- code is not a foreign key: index entries can point to a category ('M7510').
+create table icd10_terms (
+  id      serial primary key,
+  code    text not null,
+  term    text not null,
+  source  text not null check (source in ('index', 'inclusion'))
+);
+
 -- Your hand-assigned answer key.
 create table reference_labels (
   id          serial primary key,
