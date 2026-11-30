@@ -28,6 +28,7 @@ load_dotenv(ROOT / ".env")   # reads GEMINI_API_KEY (and GEMINI_MODEL) from .env
 
 DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 MAX_ATTEMPTS = 3   # retry a failed API call this many times
+PAUSE_SECONDS = 4  # wait between notes: the free tier allows 15 requests per minute
 # How long the model "thinks" before answering. At the model's default the
 # first full run timed out on Google's side (503 "Deadline expired"), so we
 # use LOW and record the level with each run.
@@ -134,6 +135,8 @@ def run_eval_set(client, model, prompt_version, comment, thinking):
 
         failed = []
         for i, note_id in enumerate(note_ids, start=1):
+            if i > 1:
+                time.sleep(PAUSE_SECONDS)   # stay under the per-minute request limit
             cur.execute("select raw_text from notes where id = %s", (note_id,))
             text = cur.fetchone()[0]
             try:
